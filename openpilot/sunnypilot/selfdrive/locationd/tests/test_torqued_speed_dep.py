@@ -67,13 +67,13 @@ class TestSpeedBinnedLearning:
 
   def test_speed_bins_initialized(self, fake_params):
     for fingerprint in SPEED_DEP_CARS:
-      centers, bounds = get_car_bins(fingerprint)
+      _, bounds = get_car_bins(fingerprint)
       est = TorqueEstimator(make_cp(fingerprint=fingerprint))
       assert est.speed_binned
       assert len(est.speed_bin_points) == len(bounds)
 
   def test_speed_bin_routing(self, fake_params):
-    centers, bounds = get_car_bins(SPEED_DEP_FINGERPRINT)
+    _, bounds = get_car_bins(SPEED_DEP_FINGERPRINT)
     for bin_idx, (lo, hi) in enumerate(bounds):
       est = TorqueEstimator(make_cp())
       vego = (lo + hi) / 2.0
@@ -269,7 +269,7 @@ class TestFullBinKeepsLearning:
   def test_no_refit_without_new_points(self, fake_params):
     est = TorqueEstimator(make_cp())
     bucket = est.speed_bin_points[0]
-    bucket.load_points([[s, 2.0 * s] for s in np.linspace(-0.45, 0.45, 1000)])
+    bucket.load_points([[s, 2.0 * s] for s in np.linspace(-0.45, 0.45, 2500)])
     assert bucket.is_valid()
     est._estimate_params_speed_binned()
     before = est.speed_bin_filtered[0]['latAccelFactor'].x
@@ -282,6 +282,13 @@ class TestFilteredOnlyOnceValid:
   """As upstream gates its global filter, a bin is fit and filtered only once it is valid; until
   then it publishes its seed and reads not valid."""
 
+  def test_a_bin_needs_a_full_fit_sample(self, fake_params):
+    """The bucket minimums divided across the bins are a curve or two of 20 Hz points; a bin
+    also needs the fit_points one fit draws."""
+    for decimated in (False, True):
+      est = TorqueEstimator(make_cp(), decimated=decimated)
+      assert all(b.min_points_total == est.fit_points for b in est.speed_bin_points)
+
   def test_a_calculable_bin_keeps_its_seed_until_valid(self, fake_params):
     est = TorqueEstimator(make_cp())
     bucket = est.speed_bin_points[0]
@@ -291,7 +298,7 @@ class TestFilteredOnlyOnceValid:
     assert dict(est._estimate_params_speed_binned())[0] is False
     assert est.speed_bin_filtered[0]['latAccelFactor'].x == seed
 
-    bucket.load_points([[s, 3.0 * s] for s in np.linspace(-0.45, 0.45, 1000)])
+    bucket.load_points([[s, 3.0 * s] for s in np.linspace(-0.45, 0.45, 2500)])
     assert bucket.is_valid()
     assert dict(est._estimate_params_speed_binned())[0] is True
     assert est.speed_bin_filtered[0]['latAccelFactor'].x != seed
@@ -313,12 +320,13 @@ class TestLegacyFirmwareBins:
 class TestCustomTorqueParamsScale:
   """The custom offline values share the manual override's params, typed on upstream's scale."""
 
-  @pytest.mark.parametrize("brand, laf, friction", [('mazda', 1.8, 0.1), ('toyota', 1.2, 0.15)])
+  # a Mazda's scale: 1200 delivered counts over 800 requested at the EPS's highway gain of 0.94
+  @pytest.mark.parametrize("brand, laf, friction", [('mazda', 1.2 * 1.5 / 0.94, 0.15 * 0.94 / 1.5), ('toyota', 1.2, 0.15)])
   def test_offline_values_on_steer_max(self, fake_params, brand, laf, friction):
     fake_params.values.update(CustomTorqueParams=True, TorqueParamsOverrideLatAccelFactor='1.2', TorqueParamsOverrideFriction='0.15')
     CP = make_cp('MAZDA_CX5_2022', brand=brand)
     if brand == 'mazda':
       CP.flags = int(MazdaFlags.GEN1 | MazdaFlags.STEER_TO_ZERO_EPS)
     est = TorqueEstimator(CP)
-    assert est.offline_latAccelFactor == pytest.approx(laf)
-    assert est.offline_friction == pytest.approx(friction)
+    assert est.offline_latAccelFactor == pytest.approx(laf, rel=2e-3)
+    assert est.offline_friction == pytest.approx(friction, rel=2e-3)

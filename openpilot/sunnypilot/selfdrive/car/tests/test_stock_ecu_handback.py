@@ -6,7 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 from opendbc.car import structs
 from opendbc.sunnypilot.car.stock_ecu import StockEcuState
-from openpilot.sunnypilot.selfdrive.car.stock_ecu_handback import (HANDBACK_WAIT_T, REQUEST_KEY, RESULT_KEY,
+from openpilot.sunnypilot.selfdrive.car.stock_ecu_handback import (FAILED_KEY, HANDBACK_WAIT_T, REQUEST_KEY, RESULT_KEY,
                                                                    StockEcuHandBackGate, StockEcuHandBackServer)
 from openpilot.sunnypilot.selfdrive.car.tests.fakes import FakeClock, FakeParams, answer
 
@@ -61,6 +61,30 @@ class TestStockEcuHandBackGate:
     answer(params, RESTORED)
     assert hw.ready(started=True) and mgr.ready(started=True)
 
+  def test_a_joiner_withdrawing_leaves_the_request_open(self):
+    # manager's shutdown joined forced offroad's request, then the user powered back on
+    hw, params, _ = _gate()
+    hw.ready(started=True, hold_on_failure=True)
+    mgr = StockEcuHandBackGate(params, now=FakeClock())
+    mgr.ready(started=True)
+    mgr.reset()
+    assert params.get(REQUEST_KEY) == {"id": 1} and hw.pending
+    answer(params, RESTORED)
+    assert hw.ready(started=True, hold_on_failure=True)
+
+  def test_a_consumer_left_waiting_asks_again(self):
+    # forced offroad withdrawn (exit button) while manager's shutdown waits on the same request
+    hw, params, _ = _gate()
+    hw.ready(started=True, hold_on_failure=True)
+    mgr = StockEcuHandBackGate(params, now=FakeClock())
+    mgr.ready(started=True)
+    hw.reset()
+    assert params.get(REQUEST_KEY) is None
+    assert not mgr.ready(started=True)
+    assert mgr.pending and params.get(REQUEST_KEY) == {"id": mgr.request_id}
+    answer(params, RESTORED, mgr.request_id)
+    assert mgr.ready(started=True)
+
   def test_a_withdrawable_stop_holds_on_failure_until_late_recovery(self):
     gate, params, clock = _gate()
     gate.ready(started=True, hold_on_failure=True)
@@ -71,12 +95,14 @@ class TestStockEcuHandBackGate:
     assert not gate.ready(started=True, hold_on_failure=True)
     answer(params, RESTORED)
     assert gate.ready(started=True, hold_on_failure=True)
+    assert not params.get_bool(FAILED_KEY)  # recovered, nothing to tell
 
   def test_a_stop_with_no_cancel_proceeds_on_failure(self):
     gate, params, _ = _gate()
     gate.ready(started=True)
     answer(params, FAILED)
     assert gate.ready(started=True)
+    assert params.get_bool(FAILED_KEY)  # the next session tells the driver
 
   def test_no_answer_at_all_is_bounded(self):
     # no card alive to answer: nothing holds the ECU, so nothing is gained by waiting
@@ -87,9 +113,10 @@ class TestStockEcuHandBackGate:
       assert not gate.ready(started=True, hold_on_failure=hold)
       clock.t = HANDBACK_WAIT_T + 0.1
       assert gate.ready(started=True, hold_on_failure=hold)
+      assert not params.get_bool(FAILED_KEY)  # nobody answered: the radar's state is unknown
 
   def test_going_offroad_mid_wait_releases(self):
-    gate, params, _ = _gate()
+    gate, _, _ = _gate()
     assert not gate.ready(started=True)
     assert gate.ready(started=False)
     assert not gate.pending

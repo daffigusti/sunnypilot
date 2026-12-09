@@ -5,8 +5,9 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 from collections.abc import Callable
-import pyray as rl
+import raylib_nb as rl
 
+from opendbc.sunnypilot.car.interfaces import has_bsm
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, option_item_sp, multiple_button_item_sp, LineSeparatorSP
@@ -14,7 +15,11 @@ from openpilot.system.ui.widgets.network import NavButton
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 from openpilot.system.ui.widgets import Widget
 
-from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
+from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import is_auto_mode
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_change_speed_split import (
+  NUDGE_UNDER_PARAM, NUDGE_UNDER_SPEED_MAX, NUDGE_UNDER_SPEED_MIN, NUDGE_UNDER_SPEED_PARAM, NUDGE_UNDER_SPEED_STEP,
+)
+from openpilot.system.ui.sunnypilot.lib.switch import Switch
 
 
 class LaneChangeSettingsLayout(Widget):
@@ -45,6 +50,18 @@ class LaneChangeSettingsLayout(Widget):
                       f"2 {tr('s')}" if x == 4 else
                       f"3 {tr('s')}")
     )
+    # zoompilot: an auto setting drops back to nudge below this speed; the step below the slowest is off
+    self._nudge_under = option_item_sp(
+      param=NUDGE_UNDER_SPEED_PARAM,
+      title=lambda: tr("Nudge Under"),
+      description=lambda: tr("Below this speed, push the wheel to change lanes. Above it, the car changes lanes " +
+                             "by itself. Off: no push needed at any speed."),
+      min_value=NUDGE_UNDER_SPEED_MIN,
+      max_value=NUDGE_UNDER_SPEED_MAX,
+      value_change_step=NUDGE_UNDER_SPEED_STEP,
+      label_callback=lambda speed: f'{speed} {"km/h" if ui_state.is_metric else "mph"}',
+      switch=Switch(NUDGE_UNDER_PARAM, False, tr("Off")),
+    )
     self._bsm_delay = toggle_item_sp(
       param="AutoLaneChangeBsmDelay",
       title=lambda: tr("Auto Lane Change: Delay with Blind Spot"),
@@ -62,14 +79,20 @@ class LaneChangeSettingsLayout(Widget):
       button_width=280,
       inline=False,
     )
-    self._road_edge_block = toggle_item_sp(
-      param="RoadEdgeLaneChangeEnabled",
+    # stored value is relc.RoadEdgeMode
+    self._road_edge_block = multiple_button_item_sp(
       title=lambda: tr("Block Lane Change: Road Edge Detection"),
-      description=lambda: tr("Blocks the lane change if the model sees a road edge on your signaled side."),
+      description=lambda: tr("Blocks the lane change if the model sees a road edge on your signaled side. " +
+                             "Silent shows the alert without the chime."),
+      buttons=[lambda: tr("Off"), lambda: tr("Audible"), lambda: tr("Silent")],
+      param="RoadEdgeLaneChangeEnabled",
+      button_width=280,
+      inline=False,
     )
 
     items = [
       self._lane_change_timer,
+      self._nudge_under,
       LineSeparatorSP(40),
       self._bsm_delay,
       LineSeparatorSP(40),
@@ -95,7 +118,10 @@ class LaneChangeSettingsLayout(Widget):
     self._scroller.show_event()
 
   def _update_toggles(self):
-    enable_bsm = ui_state.CP is not None and ui_state.CP.enableBsm
+    enable_bsm = ui_state.CP is not None and has_bsm(ui_state.CP, ui_state.CP_SP)
     if not enable_bsm and ui_state.params.get_bool("AutoLaneChangeBsmDelay"):
       ui_state.params.remove("AutoLaneChangeBsmDelay")
-    self._bsm_delay.action_item.set_enabled(enable_bsm and ui_state.params.get("AutoLaneChangeTimer", return_default=True) > AutoLaneChangeMode.NUDGE)
+    alc_timer = ui_state.params.get("AutoLaneChangeTimer", return_default=True)
+    self._bsm_delay.action_item.set_enabled(enable_bsm and is_auto_mode(alc_timer))
+    # only an auto mode has anything to drop back to nudge
+    self._nudge_under.set_visible(is_auto_mode(alc_timer))

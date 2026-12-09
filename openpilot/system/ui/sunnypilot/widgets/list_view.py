@@ -5,8 +5,9 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 from collections.abc import Callable, Sequence
+import time
 
-import pyray as rl
+import raylib_nb as rl
 from openpilot.common.params import Params
 from openpilot.system.ui.lib.application import gui_app, MousePos, FontWeight, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -18,6 +19,7 @@ from openpilot.system.ui.widgets.list_view import ListItem, ToggleAction, ItemAc
                                                   _resolve_value, BUTTON_WIDTH, BUTTON_HEIGHT, TEXT_PADDING, DualButtonAction
 from openpilot.system.ui.widgets.scroller_tici import LineSeparator, LINE_COLOR, LINE_PADDING
 from openpilot.system.ui.sunnypilot.lib.styles import style
+from openpilot.system.ui.sunnypilot.lib.switch import Switch
 from openpilot.system.ui.sunnypilot.widgets.option_control import OptionControlSP, LABEL_WIDTH
 
 
@@ -126,18 +128,39 @@ class DualButtonActionSP(DualButtonAction):
 
 
 class MultipleButtonActionSP(MultipleButtonAction):
+  # a write from elsewhere (sunnylink, SSH, a migration) shows within this; a tap writes and shows at once
+  PARAM_READ_PERIOD = 1.0
+
   def __init__(self, buttons: Sequence[str | Callable[[], str]], button_width: int, selected_index: int = 0, callback: Callable | None = None,
                param: str | None = None):
     MultipleButtonAction.__init__(self, buttons, button_width, selected_index, callback)
     self.param_key = param
     self.params = Params()
-    if self.param_key:
-      self.selected_button = int(self.params.get(self.param_key, return_default=True))
+    self._param_read_t = 0.0
+    self._read_param()
     self._anim_x: float | None = None
     self.enabled_buttons: set[int] | None = None
 
   def set_enabled_buttons(self, indices: set[int] | None):
     self.enabled_buttons = indices
+
+  def set_selected_button(self, index: int):
+    # any stored value, unlike the base: one with no button (Jetlink's Wi-Fi, set over SSH) highlights none
+    self.selected_button = index
+
+  def _read_param(self) -> None:
+    if not self.param_key:
+      return
+    self._param_read_t = time.monotonic()
+    value = self.params.get(self.param_key, return_default=True)
+    if value is not None:  # unset with no default: keep the constructor's selection
+      self.set_selected_button(int(value))
+
+  def _update_state(self):
+    # follow the param when something else writes it, or a tap would write the old choice back;
+    # a file read per visible row per frame is too much for the CPU-rendered UI, so on a period
+    if self.param_key and time.monotonic() - self._param_read_t >= self.PARAM_READ_PERIOD:
+      self._read_param()
 
   def _render(self, rect: rl.Rectangle):
 
@@ -157,14 +180,15 @@ class MultipleButtonActionSP(MultipleButtonAction):
     border_color = style.MBC_BG_CHECKED_ENABLED if self.enabled else style.MBC_DISABLED
     rl.draw_rectangle_rounded_lines_ex(track_rect, 0.2, 20, 2, border_color)
 
-    # highlight with animation
-    target_x = rect.x + self.selected_button * self.button_width
-    if not self._anim_x:
-      self._anim_x = target_x
-    self._anim_x += (target_x - self._anim_x) * 0.2
+    # highlight with animation, for a value that has a button
+    if 0 <= self.selected_button < len(self.buttons):
+      target_x = rect.x + self.selected_button * self.button_width
+      if not self._anim_x:
+        self._anim_x = target_x
+      self._anim_x += (target_x - self._anim_x) * 0.2
 
-    highlight_rect = rl.Rectangle(self._anim_x, button_y, self.button_width, style.BUTTON_HEIGHT)
-    rl.draw_rectangle_rounded(highlight_rect, 0.2, 20, highlight_color)
+      highlight_rect = rl.Rectangle(self._anim_x, button_y, self.button_width, style.BUTTON_HEIGHT)
+      rl.draw_rectangle_rounded(highlight_rect, 0.2, 20, highlight_color)
 
     # text
     for i, _text in enumerate(self.buttons):
@@ -191,7 +215,7 @@ class MultipleButtonActionSP(MultipleButtonAction):
       button_x = self._rect.x + i * self.button_width
       button_rect = rl.Rectangle(button_x, button_y, self.button_width, style.BUTTON_HEIGHT)
 
-      if rl.check_collision_point_rec(mouse_pos, button_rect):
+      if rl.check_collision_point_rec(rl.Vector2(mouse_pos.x, mouse_pos.y), button_rect):
         # Check if this specific button is enabled
         if self.enabled_buttons is not None and i not in self.enabled_buttons:
           return
@@ -201,14 +225,14 @@ class MultipleButtonActionSP(MultipleButtonAction):
           self.callback(i)
 
     if self.param_key:
-      self.params.put(self.param_key, self.selected_button)
+      self.params.put(self.param_key, self.selected_button, block=True)  # _update_state re-reads it next frame
 
 
 class ListItemSP(ListItem):
   def __init__(self, title: str | Callable[[], str] = "", icon: str | None = None, description: str | Callable[[], str] | None = None,
                description_visible: bool = False, callback: Callable | None = None,
                action_item: ItemAction | None = None, inline: bool = True, title_color: rl.Color = style.ITEM_TEXT_COLOR):
-    ListItem.__init__(self, title, icon, description, description_visible, callback, action_item)
+    ListItem.__init__(self, title, icon, description, description_visible, callback, action_item=action_item)
     self.title_color = title_color
     self.inline = inline
     if not self.inline:
@@ -285,7 +309,8 @@ class ListItemSP(ListItem):
       return
 
     # Don't draw items that are not in parent's viewport
-    if (self._rect.y + self.rect.height) <= self._parent_rect.y or self._rect.y >= (self._parent_rect.y + self._parent_rect.height):
+    if self._parent_rect is not None and ((self._rect.y + self.rect.height) <= self._parent_rect.y or
+                                          self._rect.y >= (self._parent_rect.y + self._parent_rect.height)):
       return
 
     content_x = self._rect.x + style.ITEM_PADDING
@@ -378,10 +403,11 @@ def option_item_sp(title: str | Callable[[], str], param: str,
                    value_change_step: int = 1, on_value_changed: Callable[[int], None] | None = None,
                    enabled: bool | Callable[[], bool] = True,
                    icon: str = "", label_width: int = LABEL_WIDTH, value_map: dict[int, int] | None = None,
-                   use_float_scaling: bool = False, label_callback: Callable[[int], str] | None = None, inline: bool = False) -> ListItemSP:
+                   use_float_scaling: bool = False, label_callback: Callable[[int], str] | None = None, inline: bool = False,
+                   switch: Switch | None = None) -> ListItemSP:
   action = OptionControlSP(
     param, min_value, max_value, value_change_step,
-    enabled, on_value_changed, value_map, label_width, use_float_scaling, label_callback
+    enabled, on_value_changed, value_map, label_width, use_float_scaling, label_callback, switch
   )
   return ListItemSP(title=title, description=description, action_item=action, icon=icon, inline=inline)
 

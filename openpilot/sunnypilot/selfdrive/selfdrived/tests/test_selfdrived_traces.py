@@ -48,8 +48,7 @@ class TraceTest(OpenpilotTestCase):
            state=AcceleratorState.none, standstill=False) -> tuple[list[str], list[str]]:
     """One update_events, and everything it raised."""
     sd = self.sd
-    sd.params.get_bool.return_value = loading
-    sd.params.get.return_value = active
+    sd.chestnut_loading, sd.chestnut_active = loading, active  # as params_thread reads them
     # modelV2 and modelDataV2SP are published together; the native block reads
     # a board as failed only once a modelV2 it had has gone away
     for service in ('modelV2', 'modelDataV2SP'):
@@ -83,7 +82,7 @@ class ChestnutTraces(TraceTest):
     # modeld writes ChestnutActive=False first: the load timed out or threw.
     self.assertEqual(self.step(loading=True, active=False, alive=False), ([INIT, 'bigModelLoading', 'bigModelFailed'], []))
     # and clears ChestnutLoading once the small model is up; that second edge
-    # used to chime "Big Model Ready" over "Big Model Failed"
+    # must not chime "Big Model Ready" over "Big Model Failed"
     self.assertEqual(self.step(loading=False, active=False), ([INIT], []))
     for _ in range(10):
       self.assertEqual(self.step(loading=False, active=False), ([INIT], []))
@@ -124,7 +123,7 @@ class JetlinkTrace(TraceTest):
     self.assertEqual(self.step(state=AcceleratorState.ready, standstill=True), ([INIT], []))
     # the driver turns everything off: it swaps. A second in which nothing
     # engages while the large model builds its history, then one chime, which
-    # now means the driver can engage
+    # means the driver can engage
     self.engage()
     swap = self.steps(SWITCHING_TICKS + 10, state=AcceleratorState.running, big=True)
     self.assertEqual(swap[:SWITCHING_TICKS], [([INIT, 'bigModelLoading'], [])] * SWITCHING_TICKS)

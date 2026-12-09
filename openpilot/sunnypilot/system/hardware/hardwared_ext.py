@@ -12,8 +12,9 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.selfdrive.car.stock_ecu_handback import StockEcuHandBackGate
 
-# how long a shutdown waits on an accelerator that has not taken the request to power off
-ACCELERATOR_OFF_WAIT_T = 25.0
+# the longest a shutdown waits on the accelerator: jetlink's own deadline
+# (SHUTDOWN_TIMEOUT) and 5 s, so a jetlink regression never keeps a comma on
+ACCELERATOR_OFF_WAIT_T = 25.0 + 5.0
 
 
 class HardwaredExt:
@@ -29,14 +30,15 @@ class HardwaredExt:
   run. Entering waits on the stock ECU hand-back while onroad (stock_ecu_handback.py); a
   failed hand-back keeps the forced-offroad request open (the exit button withdraws it)
   rather than stopping on a timer.
-  Exiting clears the previous session's CarParams and readiness first, so pandad sequences
-  the fresh session like a boot (ELM327 until the new CarParams is ready) instead of
+  Exiting with the ignition on clears the previous session's CarParams and readiness first, so
+  pandad sequences the fresh session like a boot (ELM327 until the new CarParams is ready) instead of
   applying the old safety and opening the relay seconds before controls come up.
 
-  An accelerator on its own supply outlives the comma, so a shutdown asks it once to power
-  off and DoShutdown waits until it took the request or ACCELERATOR_OFF_WAIT_T has passed.
-  hardware_thread keeps publishing deviceState through that wait, and no drive may start
-  under the power-off that follows (powering_off is a startup condition).
+  An accelerator on its own supply outlives the comma, so a shutdown asks it to power off
+  (jetlink's shutdown_step, which asks once and keeps its own deadline) and DoShutdown waits
+  until jetlink says it may, or ACCELERATOR_OFF_WAIT_T has passed. hardware_thread keeps
+  publishing deviceState through that wait, and no drive may start under the power-off
+  that follows (powering_off is a startup condition).
   """
 
   def __init__(self, params: Params) -> None:
@@ -44,32 +46,40 @@ class HardwaredExt:
     self.handback = StockEcuHandBackGate(params)
     self.now = time.monotonic
     self.accelerator_off_ts: float | None = None
+    self.chestnut_seen = params.get_bool("ChestnutSeen")
 
   @property
   def powering_off(self) -> bool:
     return self.accelerator_off_ts is not None
 
-  def alerts(self, set_offroad_alert: Callable[..., None]) -> None:
+  def alerts(self, set_offroad_alert: Callable[..., None], device_state) -> None:
     # an enabled accelerator that cannot come up is otherwise silently absent
     accelerator_error = jetlink_adapter.reason()
     set_offroad_alert("Offroad_AcceleratorUnavailable", accelerator_error is not None, extra_text=accelerator_error)
 
-  def shutdown_ready(self, should_shutdown: bool, off_ts: float | None) -> bool:
-    """True once hardwared may put DoShutdown. Once asked, the power monitor is not consulted again."""
-    if self.accelerator_off_ts is None:
-      if not should_shutdown:
-        return False
-      cloudlog.warning(f"shutting device down, offroad since {off_ts}")
-      jetlink_adapter.request_shutdown(f"comma shutting down, offroad since {off_ts}")
-      self.accelerator_off_ts = self.now()
-    return not jetlink_adapter.shutdown_pending() or self.now() - self.accelerator_off_ts >= ACCELERATOR_OFF_WAIT_T
+    # remembered, as the chestnut may only have power while the comma is onroad: the model
+    # manager (offroad only) downloads the chestnut's model on it
+    if device_state.chestnutPresent and not self.chestnut_seen:
+      self.chestnut_seen = True
+      self.params.put_bool("ChestnutSeen", True)
 
-  def update(self, started: bool) -> bool:
+  def shutdown_ready(self, should_shutdown: bool, off_ts: float | None) -> bool:
+    """True once hardwared may put DoShutdown. From the first should_shutdown on, the power
+    monitor is not consulted again."""
+    if should_shutdown and self.accelerator_off_ts is None:
+      cloudlog.warning(f"shutting device down, offroad since {off_ts}")
+      self.accelerator_off_ts = self.now()
+    wanted = self.accelerator_off_ts is not None
+    # every loop from boot: the first also clears a request an earlier hardwared left
+    ready = jetlink_adapter.shutdown_step(wanted, f"comma shutting down, offroad since {off_ts}")
+    return wanted and (ready or self.now() - self.accelerator_off_ts >= ACCELERATOR_OFF_WAIT_T)
+
+  def update(self, started: bool, ignition: bool = True) -> bool:
     cycle = self.params.get_bool("OnroadCycleRequested")
     offroad_wanted = self.params.get_bool("OffroadModeRequested")
     offroad = self.params.get_bool("OffroadMode")
     if offroad and not offroad_wanted:
-      self.on_offroad_exit()
+      self.on_offroad_exit(ignition)
     enter = offroad_wanted and not offroad
     if not (cycle or enter):
       self.handback.reset()
@@ -86,9 +96,13 @@ class HardwaredExt:
       self.prepare_onroad_entry()
     return cycle
 
-  def on_offroad_exit(self) -> None:
+  def on_offroad_exit(self, ignition: bool) -> None:
     cloudlog.warning("leaving forced offroad")
-    self.prepare_onroad_entry()
+    # only an exit with the ignition on goes straight onroad and races pandad. Parked, the next
+    # key-on is an ordinary onroad transition, and clearing now would drop UpdateAvailable and
+    # the onroad-cleared offroad alerts while the car sits
+    if ignition:
+      self.prepare_onroad_entry()
     self.params.put_bool("OffroadMode", False, block=True)
 
   def prepare_onroad_entry(self) -> None:

@@ -17,7 +17,7 @@ import threading
 import time
 
 from functools import partial
-from openpilot.system.athena.rpc import dispatcher
+from openpilot.system.athena.rpc import boolean, dict_of, dispatcher, list_of, regex
 from openpilot.common.params import Params, ParamKeyType
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
@@ -34,10 +34,18 @@ from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_list_param
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, save_param_from_base64_encoded_string
-from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS
+from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
 
 SUNNYLINK_ATHENA_HOST = os.getenv('SUNNYLINK_ATHENA_HOST', 'wss://athena.sunnylink.ai')
+
+# upstream's rpc dispatcher rejects any param without a validator (#39190)
+PARAM_KEY = regex(r'[A-Za-z0-9_]+')
+# values are base64, except PLAIN_TEXT_PARAMS: a strict base64 rule rejected the whole map download
+# request. No control characters.
+PARAM_VALUE = regex(r'[^\x00-\x1f\x7f]*')
+# startLocalProxy sends the sunnylink token to this uri: only sunnypilot/sunnylink hosts (ssh.sunnypilot.ai)
+SUNNYLINK_PROXY_URI = regex(r'wss://([a-z0-9-]+\.)*(sunnypilot|sunnylink)\.ai(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?')
 HANDLER_THREADS = int(os.getenv('HANDLER_THREADS', "4"))
 LOCAL_PORT_WHITELIST = {8022}
 SUNNYLINK_LOG_ATTR_NAME = "user.sunny.upload"
@@ -56,9 +64,28 @@ BLOCKED_PARAMS = {
   "HasAcceptedTerms",
   "HasAcceptedTermsSP",
   "OnroadCycleRequested",      # Prevent remote cycle trigger
-  "AlphaLongitudinalEnabled",  # Flips longitudinal mode via an onroad cycle; local UI only
-  "OffroadMode",               # Applied by hardwared alone; remote writes go through OffroadModeRequested
   "ParamsVersion",         # Device-managed version counter
+}
+
+# Written by the device alone: a remote write of the key goes to the request it stands for
+REDIRECTED_PARAMS = {
+  "OffroadMode": "OffroadModeRequested",  # hardwared applies it, after any stock ECU hand-back
+}
+
+# Sent by the sunnylink frontend as plain text, not base64 ("United States"; "Peru" would also
+# decode as base64, so the key decides, not the value)
+PLAIN_TEXT_PARAMS = {"OsmLocationTitle"}
+
+# Read at fingerprint or process start (settings_ui.json needs_onroad_cycle): applied as the
+# device's own toggles do, never while engaged, and onroad a change cycles the onroad state
+ONROAD_CYCLE_PARAMS = {
+  "AlphaLongitudinalEnabled",
+  "OpenpilotEnabledToggle",
+  "RecordAudio",
+  "RecordFront",
+  "ToyotaEnforceStockLongitudinal",
+  "ToyotaStopAndGoHack",
+  "ToyotaTSS2Smooth",
 }
 
 
@@ -77,7 +104,7 @@ def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
               threading.Thread(target=sunny_log_handler, args=(end_event, comma_prime_cellular_end_event), name='log_handler'),
               threading.Thread(target=stat_handler, args=(end_event, Paths.stats_sp_root(), True), name='stat_handler'),
             ] + [
-              threading.Thread(target=jsonrpc_handler, args=(end_event, partial(startLocalProxy, end_event),), name=f'worker_{x}')
+              threading.Thread(target=jsonrpc_handler, args=(end_event, partial(startLocalProxy, end_event), SUNNYLINK_PROXY_URI), name=f'worker_{x}')
               for x in range(HANDLER_THREADS)
             ]
 
@@ -162,7 +189,7 @@ def sunny_log_handler(end_event: threading.Event, comma_prime_cellular_end_event
   comma_prime_cellular_end_event.set()
 
 
-@dispatcher.add_method
+@dispatcher.add_method(enabled=boolean)
 def toggleLogUpload(enabled: bool):
   DISALLOW_LOG_UPLOAD.clear() if enabled and DISALLOW_LOG_UPLOAD.is_set() else DISALLOW_LOG_UPLOAD.set()
 
@@ -185,6 +212,7 @@ def getParamsMetadata() -> str:
     schema = generate_schema()
     schema["capabilities"] = generate_capabilities()
     schema["capability_labels"] = CAPABILITY_LABELS
+    schema["car_capability_fields"] = CAR_CAPABILITY_FIELDS
     schema["default_model"] = DEFAULT_MODEL
     schema["default_big_model"] = jetlink_adapter.default_big_model(chestnut_present(), jetlink_adapter.status())
     schema["chestnut_active"] = params.get_bool("ChestnutActive")
@@ -195,7 +223,7 @@ def getParamsMetadata() -> str:
     raise
 
 
-@dispatcher.add_method
+@dispatcher.add_method(params_keys=list_of(PARAM_KEY), compression=boolean)
 def getParams(params_keys: list[str], compression: bool = False) -> str | dict[str, str]:
   params = Params()
   available_keys: list[str] = [k.decode('utf-8') for k in Params().all_keys()]
@@ -237,16 +265,22 @@ def getParams(params_keys: list[str], compression: bool = False) -> str | dict[s
     raise
 
 
-@dispatcher.add_method
+@dispatcher.add_method(params_to_update=dict_of(PARAM_KEY, PARAM_VALUE), compression=boolean)
 def saveParams(params_to_update: dict[str, str], compression: bool = False) -> None:
   for key, value in params_to_update.items():
     # disallow modifications to blocked parameters
     if key in BLOCKED_PARAMS:
       cloudlog.warning(f"sunnylinkd.saveParams.blocked: Attempted to modify blocked parameter '{key}'")
       continue
+    key = REDIRECTED_PARAMS.get(key, key)
+    if key in PLAIN_TEXT_PARAMS:
+      value = base64.b64encode(value.encode()).decode()
 
     try:
-      save_param_from_base64_encoded_string(key, value, compression)
+      if key in ONROAD_CYCLE_PARAMS:
+        save_onroad_cycle_param(key, value, compression)
+      else:
+        save_param_from_base64_encoded_string(key, value, compression)
     except Exception as e:
       cloudlog.error(f"sunnylinkd.saveParams.exception {e}")
 
@@ -256,6 +290,18 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
     params.put("ParamsVersion", str(current + 1), block=True)
   except Exception:
     pass
+
+
+def save_onroad_cycle_param(key: str, value: str, compression: bool) -> None:
+  """An ONROAD_CYCLE_PARAMS write. hardwared holds the cycle for any stock ECU hand-back first."""
+  params = Params()
+  if params.get_bool("IsEngaged"):
+    cloudlog.warning(f"sunnylinkd.saveParams.blocked: {key} while engaged")
+    return
+  before = params.get(key)
+  save_param_from_base64_encoded_string(key, value, compression)
+  if not params.get_bool("IsOffroad") and params.get(key) != before:
+    params.put_bool("OnroadCycleRequested", True, block=True)
 
 
 def startLocalProxy(global_end_event: threading.Event, remote_ws_uri: str, local_port: int) -> dict[str, int]:
